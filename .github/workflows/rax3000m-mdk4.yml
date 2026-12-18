@@ -1,0 +1,107 @@
+name: CMCC RAX3000M MDK4 IPK Build (ImmortalWrt 23.05.1)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-rax3000m:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync \
+            swig unzip zlib1g-dev file wget zstd xz-utils curl
+
+      - name: Download ImmortalWrt 23.05.1 SDK (mediatek/filogic)
+        run: |
+          BASE_URL="https://downloads.immortalwrt.org/releases/23.05.1/targets/mediatek/filogic"
+          SDK_FILE=$(curl -fsSL "$BASE_URL/sha256sums" | grep -oE 'immortalwrt-sdk-23\.05\.1-mediatek-filogic_[^ ]+\.tar\.(zst|xz)' | head -n1)
+          if [ -z "$SDK_FILE" ]; then
+            echo "ERROR: SDK archive not found"
+            exit 1
+          fi
+          echo "Downloading $SDK_FILE"
+          wget -q "$BASE_URL/$SDK_FILE" -O sdk.tar
+          mkdir -p sdk
+          if [[ "$SDK_FILE" == *.zst ]]; then
+            tar --zstd -xf sdk.tar -C sdk --strip-components=1
+          else
+            tar -xf sdk.tar -C sdk --strip-components=1
+          fi
+          rm -f sdk.tar
+
+      - name: Prepare feeds and create mdk4 Makefile
+        working-directory: sdk
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install libnl libpcap
+          mkdir -p package/mdk4
+          cat << 'EOF' > package/mdk4/Makefile
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=mdk4
+          PKG_VERSION:=4.2
+          PKG_RELEASE:=1
+
+          PKG_SOURCE_PROTO:=git
+          PKG_SOURCE_URL:=https://github.com/aircrack-ng/mdk4.git
+          PKG_SOURCE_VERSION:=master
+          PKG_MIRROR_HASH:=skip
+
+          PKG_LICENSE:=GPL-3.0-or-later
+          PKG_LICENSE_FILES:=COPYING
+
+          include $(INCLUDE_DIR)/package.mk
+
+          define Package/mdk4
+            SECTION:=net
+            CATEGORY:=Network
+            SUBMENU:=Wireless
+            TITLE:=Wi-Fi testing tool (MDK4)
+            URL:=https://github.com/aircrack-ng/mdk4
+            DEPENDS:=+libnl-core +libnl-genl +libpcap +libpthread
+          endef
+
+          define Package/mdk4/description
+            MDK4 is a proof-of-concept tool to exploit common IEEE 802.11 protocol weaknesses.
+          endef
+
+          TARGET_CFLAGS += -fcommon -Wno-int-conversion -Wno-implicit-function-declaration -Wno-incompatible-pointer-types
+          TARGET_CPPFLAGS += -I$(STAGING_DIR)/usr/include -I$(STAGING_DIR)/usr/include/libnl3
+          TARGET_LDFLAGS += -L$(STAGING_DIR)/usr/lib
+          MAKE_FLAGS += PREFIX=/usr LIBNL="-lnl-3 -lnl-genl-3"
+
+          define Package/mdk4/install
+          __TAB__$(INSTALL_DIR) $(1)/usr/sbin
+          __TAB__$(INSTALL_BIN) $(PKG_BUILD_DIR)/src/mdk4 $(1)/usr/sbin/
+          endef
+
+          $(eval $(call BuildPackage,mdk4))
+          EOF
+          sed -i 's/^__TAB__/\t/' package/mdk4/Makefile
+
+      - name: Compile mdk4 IPK
+        working-directory: sdk
+        run: |
+          make defconfig
+          echo "CONFIG_PACKAGE_mdk4=m" >> .config
+          make defconfig
+          make package/mdk4/compile V=s
+
+      - name: Collect IPK package
+        run: |
+          mkdir -p out
+          find sdk/bin/packages/ -name "mdk4*.ipk" -exec cp {} out/ \;
+          ls -lh out/
+          test -n "$(ls -A out/)"
+
+      - name: Upload IPK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rax3000m-mdk4-immortalwrt-23-05-1
+          path: out/*.ipk
